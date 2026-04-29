@@ -1,34 +1,53 @@
 create or replace PACKAGE BODY IMS_AUTH_PKG IS
+
   FUNCTION AUTHENTICATE(p_username IN VARCHAR2, p_password IN VARCHAR2) RETURN BOOLEAN IS
-    v_role IMS_USERS.USER_ROLE%TYPE;
-    v_USERNAME IMS_USERS.USERNAME%TYPE;
-    v_USER_ID IMS_USERS.USER_ID%TYPE;
-    v_FULL_NAME IMS_USERS.FULL_NAME%TYPE;
-    v_battalion_id IMS_USERS.BATTALION_ID%TYPE;
-    v_location_id IMS_USERS.LOCATION_ID%TYPE;
-    v_DEPARTMENT_ID IMS_USERS.DEPARTMENT_ID%TYPE;
-    v_WAREHOUSE_ID IMS_USERS.WAREHOUSE_ID%TYPE;
-    v_status IMS_USERS.USER_STATUS%TYPE;
+    -- تعريف المتغيرات المحلية لتخزين بيانات المستخدم
+    v_role           IMS_USERS.USER_ROLE%TYPE;
+    v_USERNAME       IMS_USERS.USERNAME%TYPE;
+    v_USER_ID        IMS_USERS.USER_ID%TYPE;
+    v_FULL_NAME      IMS_USERS.FULL_NAME%TYPE;
+    v_battalion_id   IMS_USERS.BATTALION_ID%TYPE;
+    v_location_id    IMS_USERS.LOCATION_ID%TYPE;
+    v_DEPARTMENT_ID  IMS_USERS.DEPARTMENT_ID%TYPE;
+    v_WAREHOUSE_ID   IMS_USERS.WAREHOUSE_ID%TYPE;
+    v_status         IMS_USERS.USER_STATUS%TYPE;
     v_CORRECT_PASSWORD VARCHAR2(4000);
   BEGIN
-    -- تحقق من وجود المستخدم وكلمة المرور الصحيحة
+    -- 1. محاولة جلب بيانات المستخدم بناءً على الاسم وكلمة المرور
     BEGIN
-      -- تعديل داخل دالة AUTHENTICATE
-SELECT 
-    m.ROLE_NO, -- نجلب الرقم بدلاً من النص
-    u.BATTALION_ID, u.LOCATION_ID, u.USER_STATUS, 
-    u.FULL_NAME, u.DEPARTMENT_ID, u.WAREHOUSE_ID, u.USER_ID
-INTO 
-    v_role, v_battalion_id, v_location_id, v_status, 
-    v_FULL_NAME, v_DEPARTMENT_ID, v_WAREHOUSE_ID, v_USER_ID
-FROM IMS_USERS u
-LEFT JOIN PM_USER_ROLE_MAP m ON u.USER_ID = m.USER_NO -- ربط لجلب رقم الدور
-WHERE UPPER(u.USERNAME) = UPPER(p_username)
-  AND u.PASSWORD = p_password;
+      SELECT 
+          m.ROLE_NO, 
+          u.BATTALION_ID, 
+          u.LOCATION_ID, 
+          u.USER_STATUS, 
+          u.FULL_NAME, 
+          u.DEPARTMENT_ID, 
+          u.WAREHOUSE_ID, 
+          u.USER_ID,
+          u.USERNAME
+      INTO 
+          v_role, 
+          v_battalion_id, 
+          v_location_id, 
+          v_status, 
+          v_FULL_NAME, 
+          v_DEPARTMENT_ID, 
+          v_WAREHOUSE_ID, 
+          v_USER_ID,
+          v_USERNAME
+      FROM IMS_USERS u
+      LEFT JOIN PM_USER_ROLE_MAP m ON u.USER_ID = m.USER_NO
+      WHERE UPPER(u.USERNAME) = UPPER(p_username)
+        AND u.PASSWORD = p_password;
 
-
+      -- 2. التحقق من حالة الحساب
       IF v_status = 'ACTIVE' THEN
-        -- نجاح الدخول
+        -- أولاً: تحديث تاريخ آخر تسجيل دخول في جدول المستخدمين
+        UPDATE IMS_USERS 
+           SET LAST_LOGIN_DATE = CURRENT_TIMESTAMP 
+         WHERE USER_ID = v_USER_ID;
+
+        -- ثانياً: ضبط متغيرات الجلسة في APEX
         APEX_UTIL.SET_SESSION_STATE('APP_USER_ROLE', v_role);
         APEX_UTIL.SET_SESSION_STATE('APP_USERNAME', v_USERNAME);
         APEX_UTIL.SET_SESSION_STATE('APP_FULL_NAME', v_FULL_NAME);
@@ -38,36 +57,20 @@ WHERE UPPER(u.USERNAME) = UPPER(p_username)
         APEX_UTIL.SET_SESSION_STATE('APP_WAREHOUSE_ID', v_WAREHOUSE_ID);
         APEX_UTIL.SET_SESSION_STATE('APP_USER_ID', v_USER_ID);
 
-
+        -- ثالثاً: تسجيل حركة دخول ناجحة في جدول السجلات
         INSERT INTO LOGIN_LOG_USERS (
-          SYSTEM_CODE,
-          USERNAME,
-          LOGIN_DATE,
-          LOGIN_STATUS,
-          USER_NOTE
+          SYSTEM_CODE, USER_ID, USERNAME, LOGIN_DATE, LOGIN_STATUS, USER_NOTE
         ) VALUES (
-          'IMS',
-          p_username,
-          current_timestamp,
-          'Y',
-          'نجح تسجيل الدخول'
+          'IMS', v_USER_ID, p_username, CURRENT_TIMESTAMP, 'Y', 'نجح تسجيل الدخول'
         );
 
         RETURN TRUE;
       ELSE
-        -- الحساب غير مفعل
+        -- الحساب موجود ولكن غير مفعل (Inactive)
         INSERT INTO LOGIN_LOG_USERS (
-          SYSTEM_CODE,
-          USERNAME,
-          LOGIN_DATE,
-          LOGIN_STATUS,
-          USER_NOTE
+          SYSTEM_CODE, USER_ID, USERNAME, LOGIN_DATE, LOGIN_STATUS, USER_NOTE
         ) VALUES (
-          'IMS',
-          p_username,
-          current_timestamp,
-          'N',
-          'فشل تسجيل الدخول: الحساب غير مفعل'
+          'IMS', v_USER_ID, p_username, CURRENT_TIMESTAMP, 'N', 'فشل تسجيل الدخول: الحساب غير مفعل'
         );
 
         RETURN FALSE;
@@ -75,66 +78,44 @@ WHERE UPPER(u.USERNAME) = UPPER(p_username)
 
     EXCEPTION
       WHEN NO_DATA_FOUND THEN
-        -- تحقق هل اسم المستخدم موجود أصلاً
+        -- 3. في حالة فشل المطابقة (اسم مستخدم أو كلمة مرور خطأ)
         BEGIN
-          SELECT USERNAME, PASSWORD
-          INTO v_USERNAME, v_CORRECT_PASSWORD
-          FROM IMS_USERS
-          WHERE USERNAME = p_username;
+          -- نتحقق هل اسم المستخدم صحيح أصلاً؟
+          SELECT USER_ID, USERNAME 
+            INTO v_USER_ID, v_USERNAME 
+            FROM IMS_USERS 
+           WHERE UPPER(USERNAME) = UPPER(p_username);
 
-          -- المستخدم موجود لكن كلمة المرور خاطئة
+          -- إذا وجده، يعني أن المشكلة في كلمة المرور فقط
           INSERT INTO LOGIN_LOG_USERS (
-            SYSTEM_CODE,
-            USERNAME,
-            LOGIN_DATE,
-            LOGIN_STATUS,
-            USER_NOTE
+            SYSTEM_CODE, USER_ID, USERNAME, LOGIN_DATE, LOGIN_STATUS, USER_NOTE
           ) VALUES (
-            'IMS',
-            p_username,
-            current_timestamp,
-            'N',
-            'فشل تسجيل الدخول: كلمة المرور خاطئة'
+            'IMS', v_USER_ID, p_username, CURRENT_TIMESTAMP, 'N', 'فشل تسجيل الدخول: كلمة المرور خاطئة'
           );
 
           RETURN FALSE;
         EXCEPTION
           WHEN NO_DATA_FOUND THEN
-            -- المستخدم غير موجود تمامًا
+            -- المستخدم غير موجود نهائياً في النظام
             INSERT INTO LOGIN_LOG_USERS (
-              SYSTEM_CODE,
-              USERNAME,
-              LOGIN_DATE,
-              LOGIN_STATUS,
-              USER_NOTE
+              SYSTEM_CODE, USER_ID, USERNAME, LOGIN_DATE, LOGIN_STATUS, USER_NOTE
             ) VALUES (
-              'IMS',
-              p_username,
-              current_timestamp,
-              'N',
-              'فشل تسجيل الدخول: المستخدم غير موجود'
+              'IMS', NULL, p_username, CURRENT_TIMESTAMP, 'N', 'فشل تسجيل الدخول: المستخدم غير موجود'
             );
 
             RETURN FALSE;
         END;
       WHEN OTHERS THEN
-        -- خطأ غير متوقع
+        -- خطأ تقني غير متوقع
         INSERT INTO LOGIN_LOG_USERS (
-          SYSTEM_CODE,
-          USERNAME,
-          LOGIN_DATE,
-          LOGIN_STATUS,
-          USER_NOTE
+          SYSTEM_CODE, USER_ID, USERNAME, LOGIN_DATE, LOGIN_STATUS, USER_NOTE
         ) VALUES (
-          'IMS',
-          p_username,
-          current_timestamp,
-          'E',
-          'حدث خطأ غير متوقع في تسجيل الدخول'
+          'IMS', NULL, p_username, CURRENT_TIMESTAMP, 'E', 'حدث خطأ غير متوقع: ' 
         );
 
         RETURN FALSE;
     END;
   END AUTHENTICATE;
+
 END IMS_AUTH_PKG;
 /
